@@ -13,6 +13,7 @@ jobs:
   tests:
     name: Test (Go ${{ matrix.go-version }})
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     strategy:
       matrix:
         go-version: ['1.27.x', 'stable']
@@ -34,6 +35,9 @@ jobs:
       - name: Build
         run: go build -v ./...
 
+      - name: Test (including contention)
+        run: go test -count=1 -timeout 120s ./...
+
       - name: Test (race, coverage)
         run: go test -timeout 120s -race -coverprofile=coverage.out -covermode=atomic ./...
 
@@ -50,12 +54,14 @@ jobs:
     needs: tests
     if: ${{ always() }}
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     steps:
       - run: test "${{ needs.tests.result }}" = success
 
   cross-build:
     name: Cross-Build (${{ matrix.goos }}/${{ matrix.goarch }})
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     strategy:
       matrix:
         include:

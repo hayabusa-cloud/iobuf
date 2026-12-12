@@ -52,6 +52,29 @@ func TestBoundedPool_BasicGetPut(t *testing.T) {
 	}
 }
 
+func TestBoundedPool_GetPutAllocs(t *testing.T) {
+	const pairs = 1024
+	pool := iobuf.NewBoundedPool[int](16)
+	pool.Fill(func() int { return 0 })
+	pool.SetNonblock(true)
+
+	// Measure one batch so integer averaging cannot hide occasional allocations.
+	allocs := testing.AllocsPerRun(1, func() {
+		for range pairs {
+			idx, err := pool.Get()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := pool.Put(idx); err != nil {
+				t.Fatal(err)
+			}
+		}
+	})
+	if allocs != 0 {
+		t.Fatalf("got %v allocations in %d Get/Put pairs, want 0", allocs, pairs)
+	}
+}
+
 func TestBoundedPool_NonblockingEmpty(t *testing.T) {
 	const capacity = 4
 	pool := iobuf.NewBoundedPool[int](capacity)
