@@ -575,7 +575,7 @@ func TestNewTierBufferPools(t *testing.T) {
 func TestBoundedPool_PutContention(t *testing.T) {
 	skipLockFreeStressUnderRace(t)
 
-	// Stress test targeting the tryPut retry path (line 384-386 in bounded_pool.go).
+	// Stress the tryPut retry path.
 	// When many goroutines try to Put simultaneously on a nearly-full pool,
 	// the tail can change between atomic loads, triggering the retry branch.
 	// Uses nonblocking mode to avoid Backoff delays.
@@ -602,12 +602,28 @@ func TestBoundedPool_PutContention(t *testing.T) {
 					continue
 				}
 				// Immediately try to put it back, contending with other goroutines.
-				_ = pool.Put(idx)
+				if err := pool.Put(idx); err != nil {
+					t.Errorf("Put(%d): %v", idx, err)
+					return
+				}
 			}
 		}(g)
 	}
 
 	wg.Wait()
+
+	// Holding all indices must exhaust the pool without issuing one twice.
+	var seen [capacity]bool
+	for range capacity {
+		idx, err := pool.Get()
+		if err != nil || seen[idx] {
+			t.Fatalf("missing or duplicate index: Get() = (%d, %v)", idx, err)
+		}
+		seen[idx] = true
+	}
+	if _, err := pool.Get(); err != iox.ErrWouldBlock {
+		t.Fatalf("Get after drain: got %v, want ErrWouldBlock", err)
+	}
 }
 
 func TestBoundedPool_ExtremeContention(t *testing.T) {
