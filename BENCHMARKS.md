@@ -1,6 +1,6 @@
 # Pool benchmarks
 
-`BenchmarkPoolReadBurst` replays the lifetime of ordinary connection read buffers on one owner goroutine. Both layouts provision 64 distinct 8 KiB buffers before timing. `ExternalSlices` keeps the bytes in a separate slice indexed by `BoundedPool[int]`, as in `urex.ReadPool`. `PooledSlices` obtains the backing from `BoundedPool[[]byte].Value`.
+`BenchmarkPoolReadBurst` replays the lifetime of ordinary connection read buffers on one owner goroutine. Both layouts provision 64 distinct 8 KiB buffers before timing. `ExternalSlices` keeps the bytes in a separate slice indexed by `BoundedPool[int]`. `PooledSlices` gets each buffer from `BoundedPool[[]byte].Value`, the layout used by `urex.ReadPool`.
 
 Each burst starts with 48 occupied slots. It tries 24 new checkouts while the old reads still hold their buffers. Four established readers each receive two 128-byte records in the same buffer. The replay verifies the payloads, returns 16 old slots, and keeps the 16 new acquisitions for later bursts. Eight attempts return `iox.ErrWouldBlock`. A live unframed `urex` runtime would allocate an owned buffer for each of those readers.
 

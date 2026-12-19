@@ -1,195 +1,177 @@
 # iobuf
 
 [![Go Reference](https://pkg.go.dev/badge/code.hybscloud.com/iobuf.svg)](https://pkg.go.dev/code.hybscloud.com/iobuf)
-[![codecov](https://codecov.io/gh/hayabusa-cloud/iobuf/branch/main/graph/badge.svg)](https://codecov.io/gh/hayabusa-cloud/iobuf)
 [![Benchmarks](https://github.com/hayabusa-cloud/iobuf/actions/workflows/benchmarks.yml/badge.svg)](https://github.com/hayabusa-cloud/iobuf/actions/workflows/benchmarks.yml)
-[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
+[![Codecov](https://codecov.io/gh/hayabusa-cloud/iobuf/graph/badge.svg)](https://codecov.io/gh/hayabusa-cloud/iobuf)
+[![License: MIT](https://img.shields.io/badge/License-MIT.svg)](LICENSE)
 
-面向低延迟系统优化的无锁、内存友好型有界缓冲池。
+Go 语言的有界缓冲池、对齐内存与分散／聚集 I/O。
 
-[English](README.md) | 简体中文 | [Español](README.es.md) | [日本語](README.ja.md) | [Français](README.fr.md)
+[English](README.md) | **简体中文** | [Español](README.es.md) | [日本語](README.ja.md) | [Français](README.fr.md)
 
-## 三层进展模型
+## 概述
 
-`iobuf` 使用我们性能生态系统中的 **Spin** 和 **Adapt** 层：
+`iobuf` 让多个 goroutine 共享一组数量固定、可重复使用的缓冲区。`Get` 成功时会占用一个槽位并返回其索引。请保留该索引，直到所有读写方和 I/O 操作都不再访问这块缓冲区。`Put` 成功后，其他调用方就可以重新使用该槽位。
 
-1.  **Strike**：系统调用 → 直接内核命中。
-2.  **Spin** 在两种模式下都使用 `spin.Wait` 重试因竞争而未能完成的索引队列更新。
-3.  **Adapt** 用于阻塞模式。池为空时的 `Get` 和池已满时的 `Put` 都使用 `iox.Backoff` 在重试前休眠。
-
-在共享池之前调用 `SetNonblock(true)`。这样，池为空时 `Get` 返回 `iox.ErrWouldBlock`，池已满时 `Put` 返回同样的错误。
-
-## 特性
-
-- **有界无锁缓冲池**：面向低延迟系统。
-- **页对齐内存分配**：兼容 DMA 和 io_uring。
-- **零拷贝 IoVec 生成**：用于向量化 I/O 系统调用。
-- **协作式退避**：使用 `iox.Backoff` 优雅处理资源耗尽。
-
-## 系统要求
-
-- **Go 1.27+**
-- **64 位 CPU**（amd64、arm64、riscv64、loong64、ppc64、s390x、mips64 等）
-
-> **注意：** 由于无锁池实现中使用 64 位原子操作，不支持 32 位架构。
-
-## 安装
-
-```bash
-go get code.hybscloud.com/iobuf
-```
-
-## 快速开始
-
-### 缓冲池
+如果池中只有一个槽位，第一次获取后再以非阻塞方式调用 `Get`，就会收到 `iox.ErrWouldBlock`。归还索引后，再次调用 `Get` 即可成功，缓冲区中仍保留着 `ping`。
 
 ```go
-// 为每个槽位分配一个 2 KiB 的缓冲区。
-pool := iobuf.NewBoundedPool[[]byte](1024)
+pool := iobuf.NewBoundedPool[[]byte](1)
 pool.Fill(func() []byte { return make([]byte, iobuf.BufferSizeSmall) })
+pool.SetNonblock(true)
 
 idx, err := pool.Get()
 if err != nil {
 	panic(err)
 }
 buf := pool.Value(idx)
-buf[0] = 1
+copy(buf, "ping")
 
-// 等应用程序和内核都用完 buf 后，将索引归还一次。
+_, err = pool.Get()
+fmt.Println(iox.IsWouldBlock(err)) // true
 if err := pool.Put(idx); err != nil {
 	panic(err)
 }
+
+next, err := pool.Get()
+if err != nil {
+	panic(err)
+}
+fmt.Println(next == idx, string(pool.Value(next)[:4])) // true ping
+fmt.Println(pool.Put(next))                            // <nil>
 ```
 
-这个切片与槽位共享底层字节。使用 `NewSmallBufferPool` 时，`Value` 返回数组的副本。修改后可用 `SetValue` 将数组写回槽位。
+## 安装
 
-### 页对齐内存
+需要 Go 1.27 或更高版本以及 64 位系统。
 
-```go
-// 单个页对齐块（默认页大小）
-block := iobuf.AlignedMemBlock()
-
-// 自定义大小和显式对齐
-mem := iobuf.AlignedMem(65536, iobuf.PageSize)
-
-// 多个对齐块
-blocks := iobuf.AlignedMemBlocks(16, iobuf.PageSize)
+```sh
+go get code.hybscloud.com/iobuf
 ```
 
-### 用于向量化 I/O 的 IoVec
+## 缓冲池操作
+
+[`NewBoundedPool[T]`](bounded_pool.go) 接受 1 到 2³¹ 之间的容量值，并向上取整到 2 的幂。`Cap()` 返回实际槽位数。首次获取前调用一次 `Fill`，它会为每个槽位调用一次工厂函数。
+
+默认情况下，`Get` 等待空闲槽位，`Put` 等待索引队列有空间。若要使用非阻塞模式，请在共享缓冲池前调用 `SetNonblock(true)`。两种模式都允许多个 goroutine 并发调用 `Get` 和 `Put`。
+
+| 调用 | 成功 | `iox.ErrWouldBlock` |
+|---|---|---|
+| `Get()` | 用返回的索引访问槽位。 | 没有可用槽位。忽略本次返回的索引，稍后重试。 |
+| `Put(idx)` | 停止访问槽位及其字节的所有视图。 | 索引队列已满。调用方仍持有索引。 |
+
+每次获取的索引都要归还给原来的池，且只能成功归还一次。若归还失败，请先确认由谁负责归还，再重试。缓冲池不会跟踪持有者，也不会清空数据。有关所有权交接和异步 I/O，请参阅[归还缓冲区](agents/return.md)。
+
+## 缓冲区存储
+
+### 切片与数组
+
+`Value` 按值返回槽位中的元素。对于 `BoundedPool[[]byte]`，返回的切片与槽位共享底层字节。请在 `Fill` 中为每个槽位单独分配存储空间。通过切片写入会直接修改槽位中的数据。要保存新的切片长度或替换切片，请调用 `SetValue`。
+
+固定大小的缓冲区类型都是数组。修改本地的 `SmallBuffer` 副本后，只有调用 `SetValue` 将数组写回，槽位中的数据才会改变。
 
 ```go
-// 将分层缓冲区转换为 iovec 用于 readv/writev
-buffers := make([]iobuf.SmallBuffer, 8)
-iovecs := iobuf.IoVecFrom(buffers)
-
-// 获取原始指针和计数用于系统调用
-addr, n := iobuf.IoVecAddrLen(iovecs)
-```
-
-## 缓冲区层级
-
-4 的幂次递增，从 32 字节开始（12 层，32 B 到 128 MiB）：
-
-| 层级 | 大小 | 用途 |
-|------|------|------|
-| Pico | 32 B | UUID、标志、微型控制消息 |
-| Nano | 128 B | HTTP 头部、JSON 令牌、小型 RPC 载荷 |
-| Micro | 512 B | DNS 数据包、MQTT 消息、协议帧 |
-| Small | 2 KiB | WebSocket 帧、小型 HTTP 响应 |
-| Medium | 8 KiB | TCP 分段、gRPC 消息、页 I/O |
-| Big | 32 KiB | TLS 记录（最大 16 KiB）、流块 |
-| Large | 128 KiB | io_uring 缓冲环、批量网络传输 |
-| Great | 512 KiB | 数据库页、大型 API 响应 |
-| Huge | 2 MiB | 大页对齐、内存映射文件 |
-| Vast | 8 MiB | 图像处理、压缩归档 |
-| Giant | 32 MiB | 视频帧、机器学习模型权重 |
-| Titan | 128 MiB | 大型数据集、最大栈安全缓冲区 |
-
-## API 概览
-
-### 池接口
-
-```go
-// 通用池接口
-type Pool[T any] interface {
-    Put(item T) error
-    Get() (item T, err error)
+pool := iobuf.NewSmallBufferPool(1)
+pool.Fill(iobuf.NewSmallBuffer)
+idx, err := pool.Get()
+if err != nil {
+	panic(err)
 }
 
-// 通过索引管理定长缓冲区数组的池
-type IndirectPool[T BufferType] interface {
-    Pool[int]
-    Value(indirect int) T
-    SetValue(indirect int, item T)
-}
+buf := pool.Value(idx)
+buf[0] = 7
+fmt.Println(pool.Value(idx)[0]) // 0
+pool.SetValue(idx, buf)
+fmt.Println(pool.Value(idx)[0]) // 7
+fmt.Println(pool.Put(idx))      // <nil>
 ```
 
-### 池构造函数
+`*BoundedPool[T]` 实现了 [`Pool[int]`](pool.go)。当 `T` 为以下十二种固定大小的缓冲区类型之一时，池还实现了 `IndirectPool[T]`。
+
+### 缓冲区规格
+
+[缓冲区类型](buffers.go)分为十二档，每一档的大小都是前一档的四倍。各缓冲池的构造函数都接受一个容量参数。初始化时使用对应的工厂函数，例如 `pool.Fill(iobuf.NewSmallBuffer)`。
+
+| 数组类型 | 大小 | 缓冲池构造函数 |
+|---|---|---|
+| `PicoBuffer` | 32 B | `NewPicoBufferPool` |
+| `NanoBuffer` | 128 B | `NewNanoBufferPool` |
+| `MicroBuffer` | 512 B | `NewMicroBufferPool` |
+| `SmallBuffer` | 2 KiB | `NewSmallBufferPool` |
+| `MediumBuffer` | 8 KiB | `NewMediumBufferPool` |
+| `BigBuffer` | 32 KiB | `NewBigBufferPool` |
+| `LargeBuffer` | 128 KiB | `NewLargeBufferPool` |
+| `GreatBuffer` | 512 KiB | `NewGreatBufferPool` |
+| `HugeBuffer` | 2 MiB | `NewHugeBufferPool` |
+| `VastBuffer` | 8 MiB | `NewVastBufferPool` |
+| `GiantBuffer` | 32 MiB | `NewGiantBufferPool` |
+| `TitanBuffer` | 128 MiB | `NewTitanBufferPool` |
+
+`TierBySize(n)` 选择能够容纳 `n` 字节的最小规格。`BufferSizeFor(n)` 返回对应的字节数。两者的上限都是 Titan，请单独检查超过 128 MiB 的请求。规格决定数组长度，内存对齐则取决于分配方式。
+
+### 副本与视图
+
+`ArrayFromSlice` 从指定的字节偏移处复制一个数组。`SliceOfArray` 将同一块存储空间作为数组切片返回。偏移量必须非负，剩余空间必须足以容纳所有数组。视图至少要包含一个数组。
 
 ```go
-func NewPicoBufferPool(capacity int) *PicoBufferBoundedPool
-func NewNanoBufferPool(capacity int) *NanoBufferBoundedPool
-func NewMicroBufferPool(capacity int) *MicroBufferBoundedPool
-func NewSmallBufferPool(capacity int) *SmallBufferBoundedPool
-func NewMediumBufferPool(capacity int) *MediumBufferBoundedPool
-func NewBigBufferPool(capacity int) *BigBufferBoundedPool
-func NewLargeBufferPool(capacity int) *LargeBufferBoundedPool
-func NewGreatBufferPool(capacity int) *GreatBufferBoundedPool
-func NewHugeBufferPool(capacity int) *HugeBufferBoundedPool
-func NewVastBufferPool(capacity int) *VastBufferBoundedPool
-func NewGiantBufferPool(capacity int) *GiantBufferBoundedPool
-func NewTitanBufferPool(capacity int) *TitanBufferBoundedPool
+data := make([]byte, 2*iobuf.BufferSizePico)
+first := iobuf.ArrayFromSlice[iobuf.PicoBuffer](data, 0)
+blocks := iobuf.SliceOfArray[iobuf.PicoBuffer](data, 0, 2)
+blocks[0][0] = 7
+fmt.Println(data[0], first[0]) // 7 0
 ```
 
-### 内存分配
+## 内存对齐
+
+`AlignedMem(size, alignment)` 按指定边界对齐字节切片的起始地址。`AlignedMemBlock()` 同时用 `PageSize` 指定大小和对齐边界，默认值为 4096 字节。可在初始化时调用 `SetPageSize` 修改该值。
+
+`AlignedMemBlocks(n, pageSize)` 将一次分配的内存划分为 `n` 个对齐块，每块占 `pageSize` 字节。下面的向量 I/O 操作使用两个这样的内存块。
 
 ```go
-func AlignedMem(size int, pageSize uintptr) []byte
-func AlignedMemBlocks(n int, pageSize uintptr) [][]byte
-func AlignedMemBlock() []byte
+blocks := iobuf.AlignedMemBlocks(2, 4096)
+vec := iobuf.IoVecFromBytesSlice(blocks)
+fmt.Println(len(vec), vec[0].Len, vec[1].Len) // 2 4096 4096
 ```
 
-### IoVec 生成
+`CacheLineAlignedMem` 和 `CacheLineAlignedMemBlocks` 按 `CacheLineSize` 对齐。该值在 arm64 上为 128 字节，在其他支持的架构上为 64 字节。若需单独分配每个字节切片，可使用 `NewBuffers(n, size)`。
+
+## 向量 I/O
+
+[`IoVecFrom`](iovec.go) 为每个数组创建一个描述符，无需复制数据。`IoVecFromBytesSlice` 采用各切片的当前长度。`IoVecFromRegisteredBuffers` 用于描述大小为 128 KiB 的 `RegisterBuffer` 数组。
 
 ```go
-func IoVecFrom[T BufferType](buffers []T) []IoVec
-func IoVecFromBytesSlice(iov [][]byte) []IoVec
-func IoVecFromRegisteredBuffers(buffers []RegisterBuffer) []IoVec
-func IoVecAddrLen(vec []IoVec) (addr uintptr, n int)
+buffers := make([]iobuf.SmallBuffer, 2)
+vec := iobuf.IoVecFrom(buffers)
+addr, n := iobuf.IoVecAddrLen(vec)
+fmt.Println(addr != 0, n, vec[0].Len) // true 2 2048
+
+buffers[0][0] = 7
+fmt.Println(*vec[0].Base) // 7
 ```
 
-## 设计
+`IoVecAddrLen` 返回第一个描述符的地址及描述符总数。向量为空时返回 `(0, 0)`。仅保存 `uintptr` 无法阻止垃圾回收。在 I/O 操作结束对向量和缓冲区的访问之前，请保持它们可达且地址稳定。
 
-有界池实现基于无锁队列算法：
+## 队列的进展保证
 
-- **内存高效**：n 容量池的 O(n) 空间复杂度
-- **缓存友好**：最小化伪共享和缓存行抖动
+缓冲池用无锁的多生产者、多消费者队列管理空闲索引。每个 64 位条目存放轮次编号和一个索引或空标记。比较并交换成功时，索引完成移交。如果调用方在推进游标前暂停，其他调用方可以代为推进。
 
-[测量缓冲池性能](BENCHMARKS.md)
+两种模式都用 `spin.Wait` 在竞争时重试更新。即使其他调用方在持续推进，单次调用仍可能反复重试。只有阻塞模式会用 `iox.Backoff` 等待队列脱离空或满的状态。
+
+队列使用 32 位游标。在一次操作仍依赖某个游标快照期间，同方向成功移交索引的次数必须少于 2³¹。这一限制适用于单个快照，缓冲池在整个生命周期内可以完成更多次移交。
+
+[有界队列模型](spec/BoundedPool.tla) · [缓冲池基准测试](BENCHMARKS.md) · [Go 示例](example_test.go)
 
 ## 参考文献
 
-- Adam Morrison and Yehuda Afek. 2013. Fast Concurrent Queues for x86 Processors. In *Proc. 18th ACM SIGPLAN Symposium
-  on Principles and Practice of Parallel Programming (PPoPP '13)*. 103–112. https://doi.org/10.1145/2442516.2442527
-- Ruslan Nikolaev. 2019. A Scalable, Portable, and Memory-Efficient Lock-Free FIFO Queue. In *33rd International
-  Symposium on Distributed Computing (DISC 2019)*. Leibniz International Proceedings in Informatics (LIPIcs) 146, 28:
-  1–28:16. https://arxiv.org/abs/1908.04511
-- Nikita Koval and Vitaly Aksenov. 2020. POSTER: Restricted Memory-Friendly Lock-Free Bounded Queues. In *Proceedings of
-  the 25th ACM SIGPLAN Symposium on Principles and Practice of Parallel Programming (PPoPP '20), February 22–26, 2020,
-  San Diego, CA, USA*. Association for Computing Machinery, New York, NY, USA, 433–434.
-  https://doi.org/10.1145/3332466.3374508
-- Ruslan Nikolaev and Binoy Ravindran. 2022. wCQ: A Fast Wait-Free Queue with Bounded Memory Usage. In *Proc. 34th ACM
-  Symposium on Parallelism in Algorithms and Architectures (SPAA '22)*. 307–319. https://arxiv.org/abs/2201.02179
-- Vitaly Aksenov, Nikita Koval, Petr Kuznetsov, and Anton Paramonov. 2024. Memory Bounds for Concurrent Bounded Queues.
-  In *Proc. 29th ACM SIGPLAN Annual Symposium on Principles and Practice of Parallel Programming (PPoPP '24)*.
-  188–199. https://arxiv.org/abs/2104.15003
-- Alexandre Denis and Charles Goedefroit. 2025. NBLFQ: A Lock-Free MPMC Queue Optimized for Low Contention. In *2025
-  IEEE International Parallel and Distributed Processing Symposium (IPDPS 2025)*.
-  962–973. https://inria.hal.science/hal-04851700/file/article-final.pdf
+- Adam Morrison and Yehuda Afek. [Fast Concurrent Queues for x86 Processors](https://doi.org/10.1145/2442516.2442527). PPoPP 2013.
+- Ruslan Nikolaev. [A Scalable, Portable, and Memory-Efficient Lock-Free FIFO Queue](https://arxiv.org/abs/1908.04511). DISC 2019.
+- Nikita Koval and Vitaly Aksenov. [Restricted Memory-Friendly Lock-Free Bounded Queues](https://doi.org/10.1145/3332466.3374508). PPoPP 2020.
+- Ruslan Nikolaev and Binoy Ravindran. [wCQ: A Fast Wait-Free Queue with Bounded Memory Usage](https://arxiv.org/abs/2201.02179). SPAA 2022.
+- Vitaly Aksenov, Nikita Koval, Petr Kuznetsov, and Anton Paramonov. [Memory Bounds for Concurrent Bounded Queues](https://arxiv.org/abs/2104.15003). PPoPP 2024.
+- Alexandre Denis and Charles Goedefroit. [NBLFQ: A Lock-Free MPMC Queue Optimized for Low Contention](https://inria.hal.science/hal-04851700/file/article-final.pdf). IPDPS 2025.
 
 ## 许可证
 
-MIT 许可证 - 详见 [LICENSE](LICENSE)。
+[MIT](LICENSE)
 
-© 2025 [Hayabusa Cloud Co., Ltd.](https://code.hybscloud.com)
+©2025 [Hayabusa Cloud Co., Ltd.](https://code.hybscloud.com)
