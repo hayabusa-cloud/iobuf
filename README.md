@@ -1,201 +1,177 @@
 # iobuf
 
 [![Go Reference](https://pkg.go.dev/badge/code.hybscloud.com/iobuf.svg)](https://pkg.go.dev/code.hybscloud.com/iobuf)
-[![codecov](https://codecov.io/gh/hayabusa-cloud/iobuf/branch/main/graph/badge.svg)](https://codecov.io/gh/hayabusa-cloud/iobuf)
 [![Benchmarks](https://github.com/hayabusa-cloud/iobuf/actions/workflows/benchmarks.yml/badge.svg)](https://github.com/hayabusa-cloud/iobuf/actions/workflows/benchmarks.yml)
-[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
+[![Codecov](https://codecov.io/gh/hayabusa-cloud/iobuf/graph/badge.svg)](https://codecov.io/gh/hayabusa-cloud/iobuf)
+[![License: MIT](https://img.shields.io/badge/License-MIT.svg)](LICENSE)
 
-Lock-free, memory-friendly bounded buffer pools for Go optimized for low-latency systems.
+Bounded buffer pools, aligned memory, and scatter/gather I/O for Go.
 
-English | [简体中文](README.zh-CN.md) | [Español](README.es.md) | [日本語](README.ja.md) | [Français](README.fr.md)
+**English** | [简体中文](README.zh-CN.md) | [Español](README.es.md) | [日本語](README.ja.md) | [Français](README.fr.md)
 
-## Three-Tier Progress Model
+## Overview
 
-`iobuf` utilizes the **Spin** and **Adapt** layers of our performance ecosystem:
+`iobuf` lets goroutines share a fixed set of reusable buffers. A successful `Get` reserves a slot and returns its index. Keep that index until every reader, writer, and I/O operation has finished with the buffer. A successful `Put` makes the slot available again.
 
-1.  **Strike**: System call → Direct kernel hit.
-2.  **Spin** uses `spin.Wait` to retry contended updates to the index queue in either mode.
-3.  **Adapt** uses `iox.Backoff` to sleep between retries when a blocking `Get` finds the pool empty or a blocking `Put` finds it full.
-
-Call `SetNonblock(true)` before sharing the pool to receive `iox.ErrWouldBlock` on an empty `Get` or a full `Put`.
-
-## Features
-
-- **Bounded lock-free buffer pools** for low-latency systems.
-- **Page-aligned memory allocation** for DMA and io_uring compatibility.
-- **Zero-copy IoVec generation** for vectored I/O syscalls.
-- **Cooperative back-off**: Uses `iox.Backoff` to handle resource exhaustion gracefully.
-
-## Requirements
-
-- **Go 1.27+**
-- **64-bit CPU** (amd64, arm64, riscv64, loong64, ppc64, s390x, mips64, etc.)
-
-> **Note:** 32-bit architectures are not supported due to 64-bit atomic operations in the lock-free pool implementation.
-
-## Installation
-
-```bash
-go get code.hybscloud.com/iobuf
-```
-
-## Quick Start
-
-### Buffer Pools
+With one slot, a second nonblocking `Get` returns `iox.ErrWouldBlock` while the first caller holds the buffer. Once the caller returns the index, the next `Get` succeeds. The bytes still contain `ping`.
 
 ```go
-// Allocate a 2 KiB buffer for each slot.
-pool := iobuf.NewBoundedPool[[]byte](1024)
+pool := iobuf.NewBoundedPool[[]byte](1)
 pool.Fill(func() []byte { return make([]byte, iobuf.BufferSizeSmall) })
+pool.SetNonblock(true)
 
 idx, err := pool.Get()
 if err != nil {
 	panic(err)
 }
 buf := pool.Value(idx)
-buf[0] = 1
+copy(buf, "ping")
 
-// Return the index once, after all application and kernel access to buf has ended.
+_, err = pool.Get()
+fmt.Println(iox.IsWouldBlock(err)) // true
 if err := pool.Put(idx); err != nil {
 	panic(err)
 }
+
+next, err := pool.Get()
+if err != nil {
+	panic(err)
+}
+fmt.Println(next == idx, string(pool.Value(next)[:4])) // true ping
+fmt.Println(pool.Put(next))                            // <nil>
 ```
 
-The slice shares the slot’s bytes. With `NewSmallBufferPool`, `Value` returns an array copy. Use `SetValue` to write a modified array back to the slot.
+## Installation
 
-### Page-Aligned Memory
+Use Go 1.27 or later on a 64-bit system.
 
-```go
-// Single page-aligned block (default page size)
-block := iobuf.AlignedMemBlock()
-
-// Custom size with explicit alignment
-mem := iobuf.AlignedMem(65536, iobuf.PageSize)
-
-// Multiple aligned blocks
-blocks := iobuf.AlignedMemBlocks(16, iobuf.PageSize)
+```sh
+go get code.hybscloud.com/iobuf
 ```
 
-### IoVec for Vectored I/O
+## Pool operations
+
+[`NewBoundedPool[T]`](bounded_pool.go) rounds the requested capacity up to a power of two. The valid range is 1 through 2³¹. `Cap()` reports the number of slots. Call `Fill` once before the first acquisition. It calls the factory once per slot.
+
+By default, `Get` waits for a free slot and `Put` waits for room in the index queue. For nonblocking calls, use `SetNonblock(true)` before sharing the pool. In either mode, multiple goroutines can call `Get` and `Put` concurrently.
+
+| Call | Success | `iox.ErrWouldBlock` |
+|---|---|---|
+| `Get()` | Use the returned index to access the slot. | No slot was available. Ignore the index and retry later. |
+| `Put(idx)` | Stop using the slot and all views of its bytes. | The index queue was full. You still own the index. |
+
+Return each acquired index to the same pool exactly once. If a return fails, check which caller is responsible for it before retrying. The pool does not track owners or clear the bytes. See [returning a buffer](agents/return.md) for handoffs and asynchronous I/O.
+
+## Buffer storage
+
+### Slices and arrays
+
+`Value` returns the stored item by value. With `BoundedPool[[]byte]`, each slice shares the bytes of its slot. Allocate separate storage for each slot in `Fill`. Writes through the slice change the stored bytes. Use `SetValue` to store a new length or replace the slice.
+
+The fixed-size buffer types are arrays. Changing a local `SmallBuffer` leaves the slot unchanged until `SetValue` copies the array back.
 
 ```go
-// Convert tiered buffers to iovec for readv/writev
-buffers := make([]iobuf.SmallBuffer, 8)
-iovecs := iobuf.IoVecFrom(buffers)
-
-// Get raw pointer and count for syscalls
-addr, n := iobuf.IoVecAddrLen(iovecs)
-```
-
-## Buffer Tiers
-
-Power-of-4 progression starting at 32 bytes (12 tiers, 32 B to 128 MiB):
-
-| Tier | Size | Use Case |
-|------|------|----------|
-| Pico | 32 B | UUIDs, flags, tiny control messages |
-| Nano | 128 B | HTTP headers, JSON tokens, small RPC payloads |
-| Micro | 512 B | DNS packets, MQTT messages, protocol frames |
-| Small | 2 KiB | WebSocket frames, small HTTP responses |
-| Medium | 8 KiB | TCP segments, gRPC messages, page I/O |
-| Big | 32 KiB | TLS records (16 KiB max), stream chunks |
-| Large | 128 KiB | io_uring buffer rings, bulk network transfers |
-| Great | 512 KiB | Database pages, large API responses |
-| Huge | 2 MiB | Huge page aligned, memory-mapped files |
-| Vast | 8 MiB | Image processing, compressed archives |
-| Giant | 32 MiB | Video frames, ML model weights |
-| Titan | 128 MiB | Large datasets, maximum stack-safe buffer |
-
-## API Overview
-
-### Pool Interfaces
-
-```go
-// Generic pool interface
-type Pool[T any] interface {
-    Put(item T) error
-    Get() (item T, err error)
+pool := iobuf.NewSmallBufferPool(1)
+pool.Fill(iobuf.NewSmallBuffer)
+idx, err := pool.Get()
+if err != nil {
+	panic(err)
 }
 
-// Index-based pool for fixed-size buffer arrays
-type IndirectPool[T BufferType] interface {
-    Pool[int]
-    Value(indirect int) T
-    SetValue(indirect int, item T)
-}
+buf := pool.Value(idx)
+buf[0] = 7
+fmt.Println(pool.Value(idx)[0]) // 0
+pool.SetValue(idx, buf)
+fmt.Println(pool.Value(idx)[0]) // 7
+fmt.Println(pool.Put(idx))      // <nil>
 ```
 
-### Pool Constructors
+`*BoundedPool[T]` implements [`Pool[int]`](pool.go). When `T` is one of the twelve fixed-size buffer types, the pool also implements `IndirectPool[T]`.
+
+### Buffer tiers
+
+The twelve [buffer types](buffers.go) increase in size by a factor of four. Each pool constructor takes a capacity. Pair it with the corresponding factory, as in `pool.Fill(iobuf.NewSmallBuffer)`.
+
+| Array type | Size | Pool constructor |
+|---|---|---|
+| `PicoBuffer` | 32 B | `NewPicoBufferPool` |
+| `NanoBuffer` | 128 B | `NewNanoBufferPool` |
+| `MicroBuffer` | 512 B | `NewMicroBufferPool` |
+| `SmallBuffer` | 2 KiB | `NewSmallBufferPool` |
+| `MediumBuffer` | 8 KiB | `NewMediumBufferPool` |
+| `BigBuffer` | 32 KiB | `NewBigBufferPool` |
+| `LargeBuffer` | 128 KiB | `NewLargeBufferPool` |
+| `GreatBuffer` | 512 KiB | `NewGreatBufferPool` |
+| `HugeBuffer` | 2 MiB | `NewHugeBufferPool` |
+| `VastBuffer` | 8 MiB | `NewVastBufferPool` |
+| `GiantBuffer` | 32 MiB | `NewGiantBufferPool` |
+| `TitanBuffer` | 128 MiB | `NewTitanBufferPool` |
+
+`TierBySize(n)` selects the smallest tier that fits `n` bytes. `BufferSizeFor(n)` returns its size. Both stop at Titan, so check requests above 128 MiB separately. The tier specifies the length. Alignment depends on how the storage is allocated.
+
+### Copies and views
+
+`ArrayFromSlice` copies one array at a byte offset. `SliceOfArray` views the same storage as a slice of arrays. Supply a nonnegative offset and enough bytes for every array. The view requires at least one array.
 
 ```go
-func NewPicoBufferPool(capacity int) *PicoBufferBoundedPool
-func NewNanoBufferPool(capacity int) *NanoBufferBoundedPool
-func NewMicroBufferPool(capacity int) *MicroBufferBoundedPool
-func NewSmallBufferPool(capacity int) *SmallBufferBoundedPool
-func NewMediumBufferPool(capacity int) *MediumBufferBoundedPool
-func NewBigBufferPool(capacity int) *BigBufferBoundedPool
-func NewLargeBufferPool(capacity int) *LargeBufferBoundedPool
-func NewGreatBufferPool(capacity int) *GreatBufferBoundedPool
-func NewHugeBufferPool(capacity int) *HugeBufferBoundedPool
-func NewVastBufferPool(capacity int) *VastBufferBoundedPool
-func NewGiantBufferPool(capacity int) *GiantBufferBoundedPool
-func NewTitanBufferPool(capacity int) *TitanBufferBoundedPool
+data := make([]byte, 2*iobuf.BufferSizePico)
+first := iobuf.ArrayFromSlice[iobuf.PicoBuffer](data, 0)
+blocks := iobuf.SliceOfArray[iobuf.PicoBuffer](data, 0, 2)
+blocks[0][0] = 7
+fmt.Println(data[0], first[0]) // 7 0
 ```
 
-### Memory Allocation
+## Aligned memory
+
+`AlignedMem(size, alignment)` aligns the start of one byte slice. `AlignedMemBlock()` uses `PageSize` for both size and alignment. It defaults to 4096 bytes. Use `SetPageSize` during initialization to change it.
+
+`AlignedMemBlocks(n, pageSize)` divides one allocation into `n` aligned blocks of `pageSize` bytes. Here two blocks supply the two regions of a vectored I/O operation.
 
 ```go
-// Page-aligned memory
-func AlignedMem(size int, pageSize uintptr) []byte
-func AlignedMemBlocks(n int, pageSize uintptr) [][]byte
-func AlignedMemBlock() []byte
-
-// Cache-line-aligned memory (prevents false sharing)
-func CacheLineAlignedMem(size int) []byte
-func CacheLineAlignedMemBlocks(n int, blockSize int) [][]byte
-const CacheLineSize  // 64 or 128 depending on architecture
+blocks := iobuf.AlignedMemBlocks(2, 4096)
+vec := iobuf.IoVecFromBytesSlice(blocks)
+fmt.Println(len(vec), vec[0].Len, vec[1].Len) // 2 4096 4096
 ```
 
-### IoVec Generation
+`CacheLineAlignedMem` and `CacheLineAlignedMemBlocks` use `CacheLineSize`, 128 bytes on arm64 and 64 elsewhere. For independently allocated byte slices, use `NewBuffers(n, size)`.
+
+## Vectored I/O
+
+[`IoVecFrom`](iovec.go) builds one descriptor per array without copying the bytes. `IoVecFromBytesSlice` uses each slice’s current length. `IoVecFromRegisteredBuffers` describes 128 KiB `RegisterBuffer` arrays.
 
 ```go
-func IoVecFrom[T BufferType](buffers []T) []IoVec
-func IoVecFromBytesSlice(iov [][]byte) []IoVec
-func IoVecFromRegisteredBuffers(buffers []RegisterBuffer) []IoVec
-func IoVecAddrLen(vec []IoVec) (addr uintptr, n int)
+buffers := make([]iobuf.SmallBuffer, 2)
+vec := iobuf.IoVecFrom(buffers)
+addr, n := iobuf.IoVecAddrLen(vec)
+fmt.Println(addr != 0, n, vec[0].Len) // true 2 2048
+
+buffers[0][0] = 7
+fmt.Println(*vec[0].Base) // 7
 ```
 
-## Design
+`IoVecAddrLen` returns the address of the first descriptor and the descriptor count, or `(0, 0)` for an empty vector. The `uintptr` alone cannot keep memory alive. Keep the vector and its buffers reachable at stable addresses until the operation releases them.
 
-The bounded pool implementation is based on lock-free queue algorithms:
+## Queue progress
 
-- **Memory-efficient**: O(n) space for n-capacity pool
-- **Cache-friendly**: Minimizes false sharing and cache-line bouncing
+The pool keeps free indices in a lock-free multi-producer, multi-consumer queue. Each 64-bit entry holds a round number and either an index or an empty marker. A successful compare-and-swap transfers the index. If the caller pauses before advancing the cursor, another caller can advance it.
 
-[Measuring pool performance](BENCHMARKS.md)
+Both modes use `spin.Wait` to retry contended updates. Individual calls can retry even as other callers make progress. Only blocking mode uses `iox.Backoff` to wait for an empty or full queue to change.
+
+The queue uses 32-bit cursors. While an operation relies on a saved cursor, fewer than 2³¹ transfers in that direction may complete. This bound applies to each snapshot. The pool can serve more transfers over its lifetime.
+
+[Bounded queue model](spec/BoundedPool.tla) · [Pool benchmarks](BENCHMARKS.md) · [Go examples](example_test.go)
 
 ## References
 
-- Adam Morrison and Yehuda Afek. 2013. Fast Concurrent Queues for x86 Processors. In *Proc. 18th ACM SIGPLAN Symposium
-  on Principles and Practice of Parallel Programming (PPoPP '13)*. 103–112. https://doi.org/10.1145/2442516.2442527
-- Ruslan Nikolaev. 2019. A Scalable, Portable, and Memory-Efficient Lock-Free FIFO Queue. In *33rd International
-  Symposium on Distributed Computing (DISC 2019)*. Leibniz International Proceedings in Informatics (LIPIcs) 146, 28:
-  1–28:16. https://arxiv.org/abs/1908.04511
-- Nikita Koval and Vitaly Aksenov. 2020. POSTER: Restricted Memory-Friendly Lock-Free Bounded Queues. In *Proceedings of
-  the 25th ACM SIGPLAN Symposium on Principles and Practice of Parallel Programming (PPoPP '20), February 22–26, 2020,
-  San Diego, CA, USA*. Association for Computing Machinery, New York, NY, USA, 433–434.
-  https://doi.org/10.1145/3332466.3374508
-- Ruslan Nikolaev and Binoy Ravindran. 2022. wCQ: A Fast Wait-Free Queue with Bounded Memory Usage. In *Proc. 34th ACM
-  Symposium on Parallelism in Algorithms and Architectures (SPAA '22)*. 307–319. https://arxiv.org/abs/2201.02179
-- Vitaly Aksenov, Nikita Koval, Petr Kuznetsov, and Anton Paramonov. 2024. Memory Bounds for Concurrent Bounded Queues.
-  In *Proc. 29th ACM SIGPLAN Annual Symposium on Principles and Practice of Parallel Programming (PPoPP '24)*.
-  188–199. https://arxiv.org/abs/2104.15003
-- Alexandre Denis and Charles Goedefroit. 2025. NBLFQ: A Lock-Free MPMC Queue Optimized for Low Contention. In *2025
-  IEEE International Parallel and Distributed Processing Symposium (IPDPS 2025)*.
-  962–973. https://inria.hal.science/hal-04851700/file/article-final.pdf
+- Adam Morrison and Yehuda Afek. [Fast Concurrent Queues for x86 Processors](https://doi.org/10.1145/2442516.2442527). PPoPP 2013.
+- Ruslan Nikolaev. [A Scalable, Portable, and Memory-Efficient Lock-Free FIFO Queue](https://arxiv.org/abs/1908.04511). DISC 2019.
+- Nikita Koval and Vitaly Aksenov. [Restricted Memory-Friendly Lock-Free Bounded Queues](https://doi.org/10.1145/3332466.3374508). PPoPP 2020.
+- Ruslan Nikolaev and Binoy Ravindran. [wCQ: A Fast Wait-Free Queue with Bounded Memory Usage](https://arxiv.org/abs/2201.02179). SPAA 2022.
+- Vitaly Aksenov, Nikita Koval, Petr Kuznetsov, and Anton Paramonov. [Memory Bounds for Concurrent Bounded Queues](https://arxiv.org/abs/2104.15003). PPoPP 2024.
+- Alexandre Denis and Charles Goedefroit. [NBLFQ: A Lock-Free MPMC Queue Optimized for Low Contention](https://inria.hal.science/hal-04851700/file/article-final.pdf). IPDPS 2025.
 
 ## License
 
-MIT License - see [LICENSE](LICENSE) for details.
+[MIT](LICENSE)
 
-© 2025 [Hayabusa Cloud Co., Ltd.](https://code.hybscloud.com)
+©2025 [Hayabusa Cloud Co., Ltd.](https://code.hybscloud.com)
